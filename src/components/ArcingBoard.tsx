@@ -34,18 +34,18 @@ function ConnectivePopup({ connectiveMatch, anchorEl, onRemove }: { connectiveMa
     >
       <div className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Relações Possíveis</div>
       <div className="flex flex-col gap-4 max-h-64 overflow-y-auto pr-1 custom-scrollbar">
-        {connectiveMatch.relations.map((apiRel: any) => {
+        {(Array.isArray(connectiveMatch?.relations) ? connectiveMatch.relations : []).filter(Boolean).map((apiRel: any, relIdx: number) => {
           const r = relations.find(fullRel => fullRel.id === apiRel.id) || apiRel;
           return (
-            <div key={r.id} className="flex flex-col gap-1.5 border-b border-slate-100 pb-3 last:border-0 last:pb-0">
+            <div key={r.id || relIdx} className="flex flex-col gap-1.5 border-b border-slate-100 pb-3 last:border-0 last:pb-0">
               <div className="flex items-center justify-between">
-                 <span className="font-bold text-slate-700 text-sm">{r.name}</span>
+                 <span className="font-bold text-slate-700 text-sm">{r.name || r.id || 'Relação'}</span>
                  <span className="bg-slate-100 text-slate-500 text-[10px] px-2 py-0.5 rounded font-bold">{r.id}</span>
               </div>
               {r.description && (
                 <div className="text-xs text-slate-500 leading-relaxed">{r.description}</div>
               )}
-              {r.connectives && (
+              {Array.isArray(r.connectives) && r.connectives.length > 0 && (
                 <div className="text-[10px] text-slate-400 mt-0.5 leading-relaxed">
                    <span className="font-semibold text-slate-500">Conectivos:</span> {r.connectives.join(', ')}
                 </div>
@@ -265,7 +265,12 @@ const ArcNodeComponent: React.FC<{
         >
           {activePopup === `hint-${prop.id}` && (
             <HintPopup
-              hint={prop.hint || (prop.connectiveMatch ? `Dica: A palavra '${prop.connectiveMatch.word}' geralmente introduz a relação de ${prop.connectiveMatch.relations[0]?.name}.` : '')}
+              hint={
+                prop.hint ||
+                (prop.connectiveMatch?.word
+                  ? `Dica: A palavra '${prop.connectiveMatch.word}' geralmente introduz a relação de ${prop.connectiveMatch.relations?.[0]?.name || 'conexão lógica'}.`
+                  : '')
+              }
               anchorEl={anchorRef.current}
               onClose={() => setActivePopup(null)}
             />
@@ -275,18 +280,28 @@ const ArcNodeComponent: React.FC<{
           </span>
           <div ref={textContainerRef} data-prop-id={prop.id} className="text-slate-700 font-sans text-sm leading-relaxed flex-1 prop-text-container select-text">
             {(() => {
-                const matches = prop.connectiveMatches?.length ? prop.connectiveMatches : (prop.connectiveMatch ? [prop.connectiveMatch] : []);
-                if (matches.length === 0) return <span>{prop.text}</span>;
+                const propText = typeof prop.text === 'string' ? prop.text : '';
+                const rawMatches = Array.isArray(prop.connectiveMatches) && prop.connectiveMatches.length > 0
+                  ? prop.connectiveMatches
+                  : (prop.connectiveMatch ? [prop.connectiveMatch] : []);
+                const matches = rawMatches.filter(
+                  (m): m is ConnectiveMatch => Boolean(m && typeof m.word === 'string' && m.word.trim().length > 0)
+                );
+                if (matches.length === 0) return <span>{propText}</span>;
                 
                 let lastIdx = 0;
                 const nodes = [];
+                const lowerPropText = propText.toLowerCase();
                 
                 matches.forEach((match, i) => {
-                  const idx = match.index !== undefined ? match.index : prop.text.toLowerCase().indexOf(match.word.toLowerCase());
-                  if (idx === -1 || idx < lastIdx) return;
+                  const wordStr = match.word;
+                  const idx = typeof match.index === 'number' && match.index >= 0
+                    ? match.index
+                    : lowerPropText.indexOf(wordStr.toLowerCase(), lastIdx);
+                  if (idx === -1 || idx < lastIdx || idx >= propText.length) return;
                   
-                  const before = prop.text.substring(lastIdx, idx);
-                  const exactWord = prop.text.substring(idx, idx + match.word.length);
+                  const before = propText.substring(lastIdx, idx);
+                  const exactWord = propText.substring(idx, idx + wordStr.length);
                   
                   if (before) nodes.push(<span key={`text-${i}`}>{before}</span>);
                   nodes.push(
@@ -307,11 +322,11 @@ const ArcNodeComponent: React.FC<{
                       {exactWord}
                     </span>
                   );
-                  lastIdx = idx + match.word.length;
+                  lastIdx = idx + wordStr.length;
                 });
                 
-                if (lastIdx < prop.text.length) {
-                  nodes.push(<span key="text-last">{prop.text.substring(lastIdx)}</span>);
+                if (lastIdx < propText.length) {
+                  nodes.push(<span key="text-last">{propText.substring(lastIdx)}</span>);
                 }
                 
                 return (
@@ -321,7 +336,7 @@ const ArcNodeComponent: React.FC<{
                       <ConnectivePopup 
                         connectiveMatch={activeConnMatch} 
                         anchorEl={connAnchor} 
-                        onRemove={() => { onRemoveConnective(prop.id, activeConnMatch); setActiveConnMatch(null); }} 
+                        onRemove={() => { onRemoveConnective?.(prop.id, activeConnMatch); setActiveConnMatch(null); }} 
                       />
                     )}
                   </span>
@@ -378,6 +393,9 @@ const ArcNodeComponent: React.FC<{
               onSplit={onSplit}
               onMerge={onMerge}
               mergeTarget={mergeTarget}
+              touchMode={touchMode}
+              setTouchMode={setTouchMode}
+              onRemoveConnective={onRemoveConnective}
             />
           ))}
         </div>
@@ -533,13 +551,22 @@ export function ArcingBoard({ propositions, setPropositions, nodes, setNodes }: 
     if (idx === -1) return;
     
     const p = { ...newProps[idx] };
-    const matches = p.connectiveMatches ? [...p.connectiveMatches] : (p.connectiveMatch ? [p.connectiveMatch] : []);
-    
-    const hasOverlap = matches.some(m => 
-      (start >= m.index && start < m.index + m.word.length) ||
-      (start + word.length > m.index && start + word.length <= m.index + m.word.length) ||
-      (start <= m.index && start + word.length >= m.index + m.word.length)
+    const rawMatches = Array.isArray(p.connectiveMatches)
+      ? p.connectiveMatches
+      : (p.connectiveMatch ? [p.connectiveMatch] : []);
+    const matches = rawMatches.filter(
+      (m): m is ConnectiveMatch => Boolean(m && typeof m.word === 'string' && m.word.length > 0)
     );
+    
+    const hasOverlap = matches.some(m => {
+      const mIdx = typeof m.index === 'number' ? m.index : (p.text || '').toLowerCase().indexOf(m.word.toLowerCase());
+      if (mIdx < 0) return false;
+      return (
+        (start >= mIdx && start < mIdx + m.word.length) ||
+        (start + word.length > mIdx && start + word.length <= mIdx + m.word.length) ||
+        (start <= mIdx && start + word.length >= mIdx + m.word.length)
+      );
+    });
     
     if (!hasOverlap) {
       matches.push({
@@ -552,7 +579,7 @@ export function ArcingBoard({ propositions, setPropositions, nodes, setNodes }: 
           description: 'Conectivo realçado manualmente pelo usuário.'
         }]
       });
-      matches.sort((a, b) => a.index - b.index);
+      matches.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
       p.connectiveMatches = matches;
       newProps[idx] = p;
       updateState(newProps, rebindTree(nodes, newProps));
@@ -567,8 +594,11 @@ export function ArcingBoard({ propositions, setPropositions, nodes, setNodes }: 
     if (idx === -1) return;
     
     const p = { ...newProps[idx] };
-    if (p.connectiveMatches) {
-      p.connectiveMatches = p.connectiveMatches.filter(m => m !== matchToRemove && m.index !== matchToRemove.index);
+    if (Array.isArray(p.connectiveMatches)) {
+      p.connectiveMatches = p.connectiveMatches.filter(m => m !== matchToRemove && m?.index !== matchToRemove?.index);
+    }
+    if (p.connectiveMatch === matchToRemove || (p.connectiveMatch?.word === matchToRemove?.word && p.connectiveMatch?.index === matchToRemove?.index)) {
+      p.connectiveMatch = undefined;
     }
     newProps[idx] = p;
     updateState(newProps, rebindTree(nodes, newProps));

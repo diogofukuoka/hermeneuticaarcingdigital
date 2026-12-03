@@ -12,7 +12,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { RelationsGuide } from './components/RelationsGuide';
 import { SavedAnalysesModal } from './components/SavedAnalysesModal';
 import { AiAnalysisPanel } from './components/AiAnalysisPanel';
-import { Proposition, parseText } from './utils/parser';
+import { Proposition, parseText, sanitizePropositions } from './utils/parser';
 import { fetchBibleText } from './utils/api';
 import { BookOpen, Save, FolderOpen, FilePlus2, LogIn, LogOut, Copy, Edit2, Check, CheckCircle2, AlertTriangle, Sparkles, KeyRound } from 'lucide-react';
 import { SavedAnalysis, ArcNodeData } from './types';
@@ -314,7 +314,7 @@ export default function App() {
           id: docSnap.id,
           title: data.title || 'Sem título',
           text: data.text || '',
-          propositions: data.propositions ? JSON.parse(data.propositions) : undefined,
+          propositions: data.propositions ? sanitizePropositions(JSON.parse(data.propositions)) : undefined,
           arcNodes: data.arcNodes ? JSON.parse(data.arcNodes) : undefined,
           aiAnalysisText: data.aiAnalysisText,
           updatedAt: data.updatedAt || 0
@@ -344,7 +344,7 @@ export default function App() {
         }
         if (data.propositions !== undefined) {
           try {
-            setPropositions(JSON.parse(data.propositions));
+            setPropositions(sanitizePropositions(JSON.parse(data.propositions)));
           } catch (e) {}
         } else if (data.text !== undefined) {
           setPropositions(parseText(data.text));
@@ -699,8 +699,9 @@ export default function App() {
         });
         if (response.ok) {
           const data = await response.json();
-          if (Array.isArray(data) && data.length > 0) {
-            parsed = data;
+          const cleaned = sanitizePropositions(data);
+          if (cleaned.length > 0) {
+            parsed = cleaned;
             parseSucceeded = true;
             break;
           }

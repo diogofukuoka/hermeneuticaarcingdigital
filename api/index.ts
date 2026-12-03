@@ -266,7 +266,35 @@ app.post("/api/parse", async (req, res) => {
         throw new Error("Empty response from AI");
       }
       const parsed = JSON.parse(cleanJsonText(resultText));
-      return res.json(parsed);
+      const normalized = Array.isArray(parsed)
+        ? parsed
+            .filter((p: any) => p && typeof p === "object" && typeof p.text === "string" && p.text.trim())
+            .map((p: any, idx: number) => {
+              const cm =
+                p.connectiveMatch &&
+                typeof p.connectiveMatch === "object" &&
+                typeof p.connectiveMatch.word === "string" &&
+                p.connectiveMatch.word.trim()
+                  ? {
+                      word: p.connectiveMatch.word,
+                      relations: Array.isArray(p.connectiveMatch.relations)
+                        ? p.connectiveMatch.relations.filter(Boolean)
+                        : [],
+                      ...(typeof p.connectiveMatch.index === "number"
+                        ? { index: p.connectiveMatch.index }
+                        : {}),
+                    }
+                  : undefined;
+              return {
+                id: typeof p.id === "string" && p.id.trim() ? p.id.trim() : `${idx + 1}a`,
+                text: p.text,
+                originalText: typeof p.originalText === "string" ? p.originalText : p.text,
+                ...(typeof p.hint === "string" && p.hint.trim() ? { hint: p.hint } : {}),
+                ...(cm ? { connectiveMatch: cm } : {}),
+              };
+            })
+        : [];
+      return res.json(normalized);
     } catch (error: any) {
       lastError = error;
       if (isQuotaOrRateLimitError(error)) {

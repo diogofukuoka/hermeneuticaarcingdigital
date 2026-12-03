@@ -173,3 +173,48 @@ function addProposition(propositions: Proposition[], text: string, vCount: numbe
     connectiveMatches: matches
   });
 }
+
+function sanitizeConnectiveMatch(raw: any): ConnectiveMatch | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  if (typeof raw.word !== 'string' || !raw.word.trim()) return undefined;
+  const rels = Array.isArray(raw.relations)
+    ? raw.relations.filter((r: any) => r && typeof r === 'object')
+    : [];
+  const match: ConnectiveMatch = {
+    word: raw.word,
+    index: typeof raw.index === 'number' ? raw.index : -1,
+    relations: rels,
+  };
+  if (match.index < 0) {
+    delete (match as any).index;
+  }
+  return match;
+}
+
+export function sanitizePropositions(raw: any): Proposition[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item) => item && typeof item === 'object')
+    .map((item, idx) => {
+      const text = typeof item.text === 'string' ? item.text : '';
+      const originalText = typeof item.originalText === 'string' ? item.originalText : text;
+      const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `${idx + 1}a`;
+      const hint = typeof item.hint === 'string' ? item.hint : undefined;
+      const connectiveMatch = sanitizeConnectiveMatch(item.connectiveMatch);
+      const connectiveMatches = Array.isArray(item.connectiveMatches)
+        ? item.connectiveMatches.map(sanitizeConnectiveMatch).filter((m): m is ConnectiveMatch => Boolean(m))
+        : undefined;
+
+      const clean: Proposition = {
+        id,
+        text,
+        originalText,
+      };
+      if (hint) clean.hint = hint;
+      if (connectiveMatch) clean.connectiveMatch = connectiveMatch;
+      if (connectiveMatches && connectiveMatches.length > 0) clean.connectiveMatches = connectiveMatches;
+      return clean;
+    })
+    .filter((p) => p.text.trim().length > 0);
+}
+
