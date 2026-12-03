@@ -441,7 +441,7 @@ export default function App() {
 
   const handleDuplicate = async (item: SavedAnalysis) => {
     if (!user) {
-      alert('Você precisa fazer login com o Google para duplicar análises.');
+      showNotification('Você precisa fazer login com o Google para duplicar análises.', 'error');
       return;
     }
     const newId = generateAnalysisId();
@@ -473,6 +473,15 @@ export default function App() {
     }
   };
 
+  const getApiEndpoints = useCallback((path: '/api/parse' | '/api/full-analysis'): string[] => {
+    const endpoints: string[] = [path];
+    const cloudFallbackOrigin = 'https://ais-pre-5ditejr32w3yk3qsglbmer-408764717527.us-east1.run.app';
+    if (typeof window !== 'undefined' && window.location.origin !== cloudFallbackOrigin) {
+      endpoints.push(`${cloudFallbackOrigin}${path}`);
+    }
+    return endpoints;
+  }, []);
+
   const runAiFullAnalysis = useCallback(async (
     textToAnalyze: string,
     targetDocId: string | null = null,
@@ -494,53 +503,88 @@ export default function App() {
     setIsAnalyzingFull(true);
     setShowAiPanel(true);
 
-    try {
-      const res = await fetch('/api/full-analysis', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: textToAnalyze }),
-        signal: controller.signal
-      });
+    const endpoints = getApiEndpoints('/api/full-analysis');
+    let lastErr: any = null;
 
-      if (!res.ok) {
-        throw new Error(`Falha no servidor (${res.status})`);
-      }
-      if (!res.body) throw new Error("Sem resposta do servidor.");
+    for (const endpoint of endpoints) {
+      if (controller.signal.aborted) return;
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: textToAnalyze }),
+          signal: controller.signal
+        });
 
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
+        if (!res.ok) {
+          let errDetail = `Falha no servidor (${res.status})`;
+          try {
+            const errJson = await res.json();
+            if (errJson?.error) errDetail = errJson.error;
+          } catch {
+            // ignore JSON parse error
+          }
+          throw new Error(errDetail);
+        }
+        if (!res.body) throw new Error("Sem resposta do servidor.");
 
-      setAiAnalysisText("");
-      setIsAnalyzingFull(false);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
 
-      let fullText = "";
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (controller.signal.aborted) {
+        let fullText = "";
+        let initializedStreamUi = false;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (controller.signal.aborted) {
+            return;
+          }
+          const chunk = decoder.decode(value, { stream: true });
+          if (!chunk) continue;
+
+          // Guard against static hosts returning an HTML page on 200 fallback
+          if (!initializedStreamUi) {
+            const trimmedChunk = (fullText + chunk).trimStart();
+            if (trimmedChunk.startsWith('<!DOCTYPE') || trimmedChunk.startsWith('<html')) {
+              throw new Error('Endpoint estático sem backend IA.');
+            }
+            initializedStreamUi = true;
+            setAiAnalysisText("");
+            setIsAnalyzingFull(false);
+          }
+
+          fullText += chunk;
+          setAiAnalysisText(prev => (prev || "") + chunk);
+        }
+
+        if (!fullText.trim()) {
+          throw new Error("Resposta vazia da IA.");
+        }
+
+        if (!controller.signal.aborted) {
+          if (targetDocId) {
+            updateRemote({ aiAnalysisText: fullText }, targetDocId);
+          }
+          showNotification('✓ Análise Exegética IA concluída!', 'success');
+        }
+        return;
+      } catch (err: any) {
+        if (err?.name === 'AbortError' || controller.signal.aborted) {
           return;
         }
-        const chunk = decoder.decode(value, { stream: true });
-        fullText += chunk;
-        setAiAnalysisText(prev => (prev || "") + chunk);
+        lastErr = err;
+        console.warn(`Attempt on ${endpoint} failed:`, err?.message || err);
       }
+    }
 
-      if (!controller.signal.aborted) {
-        if (targetDocId) {
-          updateRemote({ aiAnalysisText: fullText }, targetDocId);
-        }
-        showNotification('✓ Análise Exegética IA concluída!', 'success');
-      }
-    } catch (err: any) {
-      if (err.name === 'AbortError' || controller.signal.aborted) {
-        return;
-      }
-      console.error("Failed to fetch full analysis:", err);
+    if (!controller.signal.aborted) {
+      console.error("Failed to fetch full analysis across all endpoints:", lastErr);
       setAiAnalysisText("Erro ao processar análise avançada com a IA. Clique em 'Atualizar IA' para tentar novamente.");
       setIsAnalyzingFull(false);
       showNotification("Erro ao processar Análise Exegética IA.", "error");
     }
-  }, [updateRemote]);
+  }, [updateRemote, getApiEndpoints]);
 
   const handleLoad = (item: SavedAnalysis) => {
     // 1. Immediately abort any in-flight AI streams
@@ -637,30 +681,40 @@ export default function App() {
       textToParse = fetchedText;
       setText(fetchedText); 
     } else {
-      alert("Referência não encontrada. Verifique se o livro, capítulo e versículos estão corretos.");
+      showNotification("Referência não encontrada. Verifique se o livro, capítulo e versículos estão corretos.", "error");
       setIsAnalyzing(false);
       return;
     }
     
     let parsed: Proposition[] = [];
-    try {
-      const response = await fetch('/api/parse', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: textToParse })
-      });
-      if (response.ok) {
-        parsed = await response.json();
-      } else if (response.status === 429) {
-        alert("O limite de uso gratuito da API Gemini foi atingido. O aplicativo fará o parse localmente, o que pode ser menos preciso.");
-        throw new Error("Quota exceeded");
-      } else {
-        throw new Error("API parsing failed");
+    const parseEndpoints = getApiEndpoints('/api/parse');
+    let parseSucceeded = false;
+
+    for (const endpoint of parseEndpoints) {
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: textToParse })
+        });
+        if (response.ok) {
+          const data = await response.json();
+          if (Array.isArray(data) && data.length > 0) {
+            parsed = data;
+            parseSucceeded = true;
+            break;
+          }
+        }
+      } catch (e) {
+        console.warn(`Parse attempt on ${endpoint} failed:`, e);
       }
-    } catch (e) {
-      console.warn("Falling back to local parsing:", e);
+    }
+
+    if (!parseSucceeded) {
+      console.warn("Falling back to local parsing");
       parsed = parseText(textToParse);
     }
+
     setPropositions(parsed);
     setIsAnalyzing(false);
     

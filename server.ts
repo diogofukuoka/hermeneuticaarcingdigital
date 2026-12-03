@@ -3,26 +3,75 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
+const GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"] as const;
+const modelCooldownUntil: Record<string, number> = {};
+
+function getApiKey(): string | undefined {
+  return (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.VITE_GEMINI_API_KEY
+  );
+}
+
+function getAiClient(): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey: getApiKey(),
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
     },
-  },
-});
+  });
+}
 
-async function startServer() {
-  const app = express();
-  const PORT = 3000;
-  
-  app.use(express.json());
+function isQuotaOrRateLimitError(error: any): boolean {
+  const msg = String(error?.message || error || "");
+  return (
+    error?.status === 429 ||
+    error?.code === 429 ||
+    error?.status === "RESOURCE_EXHAUSTED" ||
+    msg.includes("429") ||
+    msg.includes("RESOURCE_EXHAUSTED") ||
+    msg.toLowerCase().includes("quota") ||
+    msg.toLowerCase().includes("rate limit")
+  );
+}
 
-  app.post("/api/parse", async (req, res) => {
-    try {
-      const { text } = req.body;
-      
-      const prompt = `Você é um linguista computacional sênior e especialista em Hermenêutica Bíblica e Análise de Discurso (método Arcing/Tracing developed by Daniel Fuller, John Piper, and Thomas Schreiner).
+function getOrderedModels(): string[] {
+  const now = Date.now();
+  const available = GEMINI_MODELS.filter(
+    (m) => !modelCooldownUntil[m] || modelCooldownUntil[m] <= now
+  );
+  const cooling = GEMINI_MODELS.filter(
+    (m) => modelCooldownUntil[m] && modelCooldownUntil[m] > now
+  );
+  return [...available, ...cooling];
+}
+
+function markModelQuotaCooldown(model: string, error: any) {
+  const msg = String(error?.message || "");
+  // Daily quota errors cool down for 15 minutes; per-minute rate limits for 60 seconds
+  const durationMs =
+    msg.includes("per day") || msg.includes("free_tier_requests")
+      ? 15 * 60 * 1000
+      : 60 * 1000;
+  modelCooldownUntil[model] = Date.now() + durationMs;
+}
+
+function cleanJsonText(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("```")) {
+    return trimmed
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/, "")
+      .trim();
+  }
+  return trimmed;
+}
+
+function buildParsePrompt(text: string): string {
+  return `Você é um linguista computacional sênior e especialista em Hermenêutica Bíblica e Análise de Discurso (método Arcing/Tracing developed by Daniel Fuller, John Piper, and Thomas Schreiner).
 
 Sempre que o usuário enviar uma referência bíblica ou um texto para analisar, siga exatamente este processo sequencial antes de compor as proposições:
 
@@ -100,45 +149,10 @@ Se o connectiveMatch for implícito (Asíndeto), coloque o conectivo de teste em
 Abaixo está o texto para analisar:
 ${text}
 `;
+}
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-        }
-      });
-
-      const resultText = response.text;
-      if (!resultText) {
-          throw new Error("Empty response from AI");
-      }
-      const parsed = JSON.parse(resultText);
-      res.json(parsed);
-
-    } catch (error: any) {
-      // Check for quota exceeded or other specific Gemini errors
-      const isQuotaError = 
-        error?.status === 429 || 
-        error?.status === "RESOURCE_EXHAUSTED" ||
-        (error?.message && error.message.includes("quota"));
-
-      if (isQuotaError) {
-        console.warn("Gemini API quota exceeded. Falling back to local parsing...");
-        return res.status(429).json({ error: "Gemini API quota exceeded. Falling back to local parsing..." });
-      }
-
-      console.error("AI parsing error:", error);
-      res.status(500).json({ error: "Failed to parse text" });
-    }
-  });
-
-
-  app.post("/api/full-analysis", async (req, res) => {
-    try {
-      const { text } = req.body;
-      
-      const prompt = `### 1. PROTOCOLO DE ANÁLISE (Fases Obrigatórias)
+function buildFullAnalysisPrompt(text: string): string {
+  return `### 1. PROTOCOLO DE ANÁLISE (Fases Obrigatórias)
 Sempre que o usuário enviar uma referência bíblica, siga exatamente este processo sequencial antes de responder:
 
 - **Fase 1: Recuperação do Texto e Segmentação Proposicional**
@@ -214,29 +228,170 @@ Crie uma tabela com as colunas:
 Texto a analisar:
 ${text}
 `;
+}
 
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.setHeader('Transfer-Encoding', 'chunked');
+async function startServer() {
+  const app = express();
+  const PORT = 3000;
 
-      const responseStream = await ai.models.generateContentStream({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
+  app.use(express.json({ limit: "2mb" }));
+
+  // Enable CORS on API endpoints so deployments on Vercel / GitHub Pages can also reach the backend
+  app.use("/api", (req, res, next) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    if (req.method === "OPTIONS") {
+      return res.status(204).end();
+    }
+    next();
+  });
+
+  app.post("/api/parse", async (req, res) => {
+    const { text } = req.body || {};
+    if (!text || typeof text !== "string" || !text.trim()) {
+      return res.status(400).json({ error: "Texto bíblico obrigatório." });
+    }
+
+    const ai = getAiClient();
+    const prompt = buildParsePrompt(text);
+    const models = getOrderedModels();
+    let lastError: any = null;
+
+    for (const model of models) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            responseMimeType: "application/json",
+          },
+        });
+
+        const resultText = response.text;
+        if (!resultText) {
+          throw new Error("Empty response from AI");
+        }
+        const parsed = JSON.parse(cleanJsonText(resultText));
+        return res.json(parsed);
+      } catch (error: any) {
+        lastError = error;
+        if (isQuotaOrRateLimitError(error)) {
+          markModelQuotaCooldown(model, error);
+          console.warn(`[parse] Model ${model} hit quota/rate limit, trying fallback model...`);
+          continue;
+        }
+        console.warn(`[parse] Model ${model} error:`, error?.message || error);
+      }
+    }
+
+    if (isQuotaOrRateLimitError(lastError)) {
+      return res.status(429).json({
+        error: "Limite de requisições da API Gemini atingido. Usando segmentação local.",
       });
+    }
 
-      for await (const chunk of responseStream) {
-        if (chunk.text) {
-          res.write(chunk.text);
+    console.error("AI parsing error across all models:", lastError);
+    return res.status(500).json({
+      error: "Failed to parse text",
+      details: lastError?.message || String(lastError),
+    });
+  });
+
+  app.post("/api/full-analysis", async (req, res) => {
+    const { text } = req.body || {};
+    if (!text || typeof text !== "string" || !text.trim()) {
+      return res.status(400).json({ error: "Texto bíblico obrigatório." });
+    }
+
+    const ai = getAiClient();
+    const prompt = buildFullAnalysisPrompt(text);
+    const models = getOrderedModels();
+    let lastError: any = null;
+    let headersCommitted = false;
+
+    const commitStreamHeaders = (modelUsed: string) => {
+      if (!headersCommitted) {
+        res.setHeader("Content-Type", "text/plain; charset=utf-8");
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.setHeader("X-Gemini-Model", modelUsed);
+        headersCommitted = true;
+      }
+    };
+
+    for (const model of models) {
+      try {
+        const responseStream = await ai.models.generateContentStream({
+          model,
+          contents: prompt,
+        });
+
+        let wroteAny = false;
+        for await (const chunk of responseStream) {
+          if (chunk.text) {
+            commitStreamHeaders(model);
+            res.write(chunk.text);
+            wroteAny = true;
+          }
+        }
+
+        if (wroteAny) {
+          res.end();
+          return;
+        }
+        throw new Error(`Empty stream from model ${model}`);
+      } catch (streamError: any) {
+        lastError = streamError;
+        if (isQuotaOrRateLimitError(streamError)) {
+          markModelQuotaCooldown(model, streamError);
+          console.warn(
+            `[full-analysis] Model ${model} hit quota/rate limit, falling back to next model...`
+          );
+          if (!headersCommitted) {
+            continue;
+          }
+        }
+
+        // If headers weren't committed yet, try non-streaming generateContent on this model before moving on
+        if (!headersCommitted && !isQuotaOrRateLimitError(streamError)) {
+          try {
+            const singleResponse = await ai.models.generateContent({
+              model,
+              contents: prompt,
+            });
+            if (singleResponse.text) {
+              commitStreamHeaders(model);
+              res.write(singleResponse.text);
+              res.end();
+              return;
+            }
+          } catch (fallbackErr: any) {
+            lastError = fallbackErr;
+            if (isQuotaOrRateLimitError(fallbackErr)) {
+              markModelQuotaCooldown(model, fallbackErr);
+            }
+          }
+        }
+
+        if (headersCommitted) {
+          // Stream already started; end cleanly
+          res.end();
+          return;
         }
       }
-      res.end();
-    } catch (error) {
-      console.error("AI full analysis error:", error);
-      res.status(500).json({ error: "Failed to perform full analysis", details: error.message || error.toString() });
     }
+
+    console.error("AI full analysis error across all models:", lastError);
+    const status = isQuotaOrRateLimitError(lastError) ? 429 : 500;
+    return res.status(status).json({
+      error: "Failed to perform full analysis",
+      details: lastError?.message || String(lastError),
+    });
   });
 
   if (process.env.NODE_ENV !== "production") {
-
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -251,7 +406,7 @@ ${text}
   }
 
   app.listen(PORT, "0.0.0.0", () => {
-    console.log('Server running on port ' + PORT);
+    console.log("Server running on port " + PORT);
   });
 }
 

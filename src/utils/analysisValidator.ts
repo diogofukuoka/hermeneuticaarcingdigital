@@ -48,6 +48,15 @@ export function isAiAnalysisMatchingText(
   docTitle?: string
 ): boolean {
   if (!aiText || !aiText.trim()) return false;
+  const trimmedAi = aiText.trim();
+  if (
+    trimmedAi.startsWith('Erro ao processar') ||
+    trimmedAi.startsWith('<!DOCTYPE') ||
+    trimmedAi.startsWith('<html') ||
+    trimmedAi.length < 80
+  ) {
+    return false;
+  }
   if (!docText || !docText.trim()) return true;
 
   const normalizedAi = aiText
