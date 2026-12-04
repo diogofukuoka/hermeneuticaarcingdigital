@@ -208,3 +208,75 @@ relations.forEach(rel => {
 
 export const sortedConnectives = Array.from(connectiveMap.keys()).sort((a, b) => b.length - a.length);
 
+export interface RelationCategoryStyle {
+  stroke: string;
+  badgeBg: string;
+  badgeText: string;
+  badgeBorder: string;
+  label: string;
+  isCoordinate: boolean;
+}
+
+export function getRelationCategoryStyle(relationId?: string): RelationCategoryStyle {
+  if (!relationId) {
+    return {
+      stroke: '#94a3b8',
+      badgeBg: 'bg-white',
+      badgeText: 'text-slate-600',
+      badgeBorder: 'border-slate-300',
+      label: 'Sem relação',
+      isCoordinate: false,
+    };
+  }
+  const normalized = relationId === '∴' ? 'Inf' : relationId === '-/+' ? '(-/+)' : relationId;
+  const rel = relations.find((r) => r.id === normalized);
+  switch (rel?.category) {
+    case 'Coordenadas':
+      return {
+        stroke: '#0284c7',
+        badgeBg: 'bg-sky-50',
+        badgeText: 'text-sky-800',
+        badgeBorder: 'border-sky-400',
+        label: 'Coordenada',
+        isCoordinate: true,
+      };
+    case 'Subord. Reiteração':
+      return {
+        stroke: '#059669',
+        badgeBg: 'bg-emerald-50',
+        badgeText: 'text-emerald-800',
+        badgeBorder: 'border-emerald-400',
+        label: 'Reiteração',
+        isCoordinate: false,
+      };
+    case 'Subord. Declaração Distinta':
+      return {
+        stroke: '#4f46e5',
+        badgeBg: 'bg-indigo-50',
+        badgeText: 'text-indigo-800',
+        badgeBorder: 'border-indigo-400',
+        label: 'Declaração Distinta',
+        isCoordinate: false,
+      };
+    case 'Subord. Declaração Contrária':
+      return {
+        stroke: '#d97706',
+        badgeBg: 'bg-amber-50',
+        badgeText: 'text-amber-900',
+        badgeBorder: 'border-amber-400',
+        label: 'Declaração Contrária',
+        isCoordinate: false,
+      };
+    default:
+      return {
+        stroke: '#64748b',
+        badgeBg: 'bg-slate-50',
+        badgeText: 'text-slate-700',
+        badgeBorder: 'border-slate-300',
+        label: 'Relação',
+        isCoordinate: false,
+      };
+  }
+}
+
+

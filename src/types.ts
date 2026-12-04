@@ -10,12 +10,16 @@ export interface Stroke {
   width: number;
 }
 
+export type MainPointDirection = 'top' | 'bottom' | 'equal';
+
 export interface ArcNodeData {
   id: string;
   type: 'leaf' | 'group';
-  proposition?: any; // We'll use Proposition from parser
+  proposition?: any; // Proposition from parser
   children?: ArcNodeData[];
   relation?: string;
+  /** Which side of the arc carries the Main Point (Ponto Principal) in Fuller/Piper Arcing */
+  mainPoint?: MainPointDirection;
 }
 
 export interface SavedAnalysis {

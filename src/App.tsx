@@ -7,14 +7,14 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { ArcingBoard } from './components/ArcingBoard';
 import { bibleBooks } from './utils/bible';
 import { NumberPicker } from './components/NumberPicker';
-import { bibleBooks as _ignore } from './utils/bible';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { RelationsGuide } from './components/RelationsGuide';
 import { SavedAnalysesModal } from './components/SavedAnalysesModal';
 import { AiAnalysisPanel } from './components/AiAnalysisPanel';
+import { CustomTextModal } from './components/CustomTextModal';
 import { Proposition, parseText, sanitizePropositions } from './utils/parser';
 import { fetchBibleText } from './utils/api';
-import { BookOpen, Save, FolderOpen, FilePlus2, LogIn, LogOut, Copy, Edit2, Check, CheckCircle2, AlertTriangle, Sparkles, KeyRound } from 'lucide-react';
+import { BookOpen, Save, FolderOpen, FilePlus2, LogIn, LogOut, Copy, Edit2, Check, CheckCircle2, AlertTriangle, Sparkles, KeyRound, ClipboardPaste, Search } from 'lucide-react';
 import { SavedAnalysis, ArcNodeData } from './types';
 import {
   db,
@@ -103,6 +103,8 @@ export default function App() {
   const [isGuideOpen, setIsGuideOpen] = useState(false);
   const [isSavedModalOpen, setIsSavedModalOpen] = useState(false);
   const [isSessionTransferOpen, setIsSessionTransferOpen] = useState(false);
+  const [isCustomTextOpen, setIsCustomTextOpen] = useState(false);
+  const [quickRef, setQuickRef] = useState('');
 
   const openManualKeyLogin = useCallback(async () => {
     const proxyAvailable = await isLocalAuthProxyAvailable();
@@ -393,11 +395,11 @@ export default function App() {
 
   const handleSave = async (forceNew: boolean = false) => {
     if (!text.trim() && arcNodes.length === 0) {
-      alert('Insira um texto bíblico ou crie arcos antes de salvar.');
+      showNotification('Insira um texto bíblico ou crie arcos antes de salvar.', 'error');
       return;
     }
     if (!user) {
-      alert('Você precisa fazer login com o Google primeiro para salvar na nuvem.');
+      showNotification('Você precisa fazer login com o Google primeiro para salvar na nuvem.', 'error');
       return;
     }
     
@@ -438,6 +440,20 @@ export default function App() {
       showNotification('Erro ao salvar na nuvem: ' + (err?.message || 'Erro desconhecido'), 'error');
     }
   };
+
+  const handleSaveRef = React.useRef(handleSave);
+  handleSaveRef.current = handleSave;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        handleSaveRef.current(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const handleDuplicate = async (item: SavedAnalysis) => {
     if (!user) {
@@ -660,32 +676,9 @@ export default function App() {
     setIsAiPanelMaximized(false);
   };
 
-  const handleAnalyze = async () => {
-    if (activeAbortControllerRef.current) {
-      activeAbortControllerRef.current.abort();
-    }
+  const runSegmentationAndAnalysis = async (textToParse: string, newTitle: string) => {
+    setArcNodes([]);
 
-    setIsAnalyzing(true);
-    
-    const refString = `${selectedBook} ${selectedChapter}${selectedStartVerse ? ':' + selectedStartVerse : ''}${selectedStartVerse && selectedEndVerse && selectedEndVerse !== selectedStartVerse ? '-' + selectedEndVerse : ''}`;
-    
-    let textToParse = text;
-    let newTitle = title;
-    
-    const fetchedText = await fetchBibleText(refString);
-    if (fetchedText) {
-      // Starting analysis of a new passage resets currentId so it NEVER overwrites previous analyses!
-      setCurrentId(null);
-      newTitle = refString;
-      setTitle(newTitle);
-      textToParse = fetchedText;
-      setText(fetchedText); 
-    } else {
-      showNotification("Referência não encontrada. Verifique se o livro, capítulo e versículos estão corretos.", "error");
-      setIsAnalyzing(false);
-      return;
-    }
-    
     let parsed: Proposition[] = [];
     const parseEndpoints = getApiEndpoints('/api/parse');
     let parseSucceeded = false;
@@ -718,9 +711,74 @@ export default function App() {
 
     setPropositions(parsed);
     setIsAnalyzing(false);
-    
+
     // Trigger Full Analysis with proper tracking
     runAiFullAnalysis(textToParse, null, newTitle);
+  };
+
+  const analyzeReference = async (
+    book: string,
+    chapter: string,
+    startVerse: string,
+    endVerse: string
+  ) => {
+    if (activeAbortControllerRef.current) {
+      activeAbortControllerRef.current.abort();
+    }
+
+    setSelectedBook(book);
+    setSelectedChapter(chapter);
+    setSelectedStartVerse(startVerse);
+    setSelectedEndVerse(endVerse);
+    setIsAnalyzing(true);
+
+    const refString = `${book} ${chapter}${startVerse ? ':' + startVerse : ''}${startVerse && endVerse && endVerse !== startVerse ? '-' + endVerse : ''}`;
+
+    const fetchedText = await fetchBibleText(refString);
+    if (!fetchedText) {
+      showNotification("Referência não encontrada. Verifique se o livro, capítulo e versículos estão corretos.", "error");
+      setIsAnalyzing(false);
+      return;
+    }
+
+    // Starting analysis of a new passage resets currentId so it NEVER overwrites previous analyses!
+    setCurrentId(null);
+    setTitle(refString);
+    setText(fetchedText);
+
+    await runSegmentationAndAnalysis(fetchedText, refString);
+  };
+
+  const handleAnalyze = async () => {
+    await analyzeReference(selectedBook, selectedChapter, selectedStartVerse, selectedEndVerse);
+  };
+
+  const handleQuickRefSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = quickRef.trim();
+    if (!raw) return;
+
+    const parsed = parseBibleReference(raw);
+    if (!parsed) {
+      showNotification('Referência não reconhecida. Exemplos: Rm 8:1-4, Fp 2:5-11 ou João 17:11-12.', 'error');
+      return;
+    }
+
+    setQuickRef('');
+    await analyzeReference(parsed.bookName, parsed.chapter, parsed.startVerse, parsed.endVerse);
+  };
+
+  const handleCustomTextSubmit = async (customTitle: string, customText: string) => {
+    if (activeAbortControllerRef.current) {
+      activeAbortControllerRef.current.abort();
+    }
+
+    setIsAnalyzing(true);
+    setCurrentId(null);
+    setTitle(customTitle);
+    setText(customText);
+
+    await runSegmentationAndAnalysis(customText, customTitle);
   };
 
   return (
@@ -730,8 +788,13 @@ export default function App() {
           <div className="w-8 h-8 bg-gradient-to-br from-indigo-600 to-indigo-800 rounded-lg shadow-sm flex items-center justify-center text-white ring-1 ring-indigo-900/10 shrink-0">
             <span className="font-serif font-bold text-[22px] leading-none drop-shadow-sm pb-0.5">ב</span>
           </div>
-          <h1 className="text-lg font-semibold tracking-tight text-slate-800 uppercase text-xs hidden lg:block">
-            Hermenêutica Digital <span className="font-light opacity-50 ml-2">| Método Arcing</span>
+          <h1 className="hidden lg:flex items-baseline gap-2 whitespace-nowrap">
+            <span className="font-serif font-semibold tracking-tight text-slate-900 text-base">
+              Hermenêutica Digital
+            </span>
+            <span className="text-xs font-medium text-slate-400">
+              Método Arcing
+            </span>
           </h1>
 
           {/* Editable Title Badge */}
@@ -887,29 +950,30 @@ export default function App() {
 
       <main className="flex flex-col flex-1 overflow-hidden">
         {/* Text Input Section */}
-        <div className="bg-white border-b px-4 py-3 flex flex-col sm:flex-row items-center gap-3 shrink-0 shadow-sm z-10 text-sm">
-          <div className="flex items-center gap-2 flex-1 w-full sm:w-auto">
+        <div className="bg-white border-b border-slate-200 px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0 z-10 text-sm">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={selectedBook}
               onChange={(e) => setSelectedBook(e.target.value)}
-              className="px-3 py-1.5 border border-slate-200 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/50 text-slate-700 font-medium"
+              aria-label="Livro bíblico"
+              className="px-2.5 py-1.5 border border-slate-200 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40 text-slate-700 font-medium text-xs sm:text-sm"
             >
               {bibleBooks.map(b => (
                 <option key={b.id} value={b.name}>{b.name}</option>
               ))}
             </select>
-            
-            <div className="flex items-center gap-1.5">
-              <span className="text-slate-500 font-medium">Cap:</span>
+
+            <div className="flex items-center gap-1">
+              <span className="text-slate-500 font-medium text-xs">Cap:</span>
               <button
                 ref={chapterBtnRef}
                 onClick={() => setActivePicker('chapter')}
-                className="w-12 h-8 px-2 border border-slate-200 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium flex items-center justify-center transition-colors"
+                className="w-11 h-8 px-2 border border-slate-200 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-700 font-mono text-xs font-semibold tabular-nums flex items-center justify-center transition-colors"
               >
                 {selectedChapter || '-'}
               </button>
               {activePicker === 'chapter' && (
-                <NumberPicker 
+                <NumberPicker
                   title="Selecionar Capítulo"
                   value={selectedChapter}
                   onChange={setSelectedChapter}
@@ -919,18 +983,18 @@ export default function App() {
                 />
               )}
             </div>
-            
-            <div className="flex items-center gap-1.5">
-              <span className="text-slate-500 font-medium ml-2">Vers:</span>
+
+            <div className="flex items-center gap-1">
+              <span className="text-slate-500 font-medium text-xs ml-1">Vers:</span>
               <button
                 ref={startVerseBtnRef}
                 onClick={() => setActivePicker('startVerse')}
-                className="w-12 h-8 px-2 border border-slate-200 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium flex items-center justify-center transition-colors"
+                className="w-11 h-8 px-2 border border-slate-200 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-700 font-mono text-xs font-semibold tabular-nums flex items-center justify-center transition-colors"
               >
                 {selectedStartVerse || '-'}
               </button>
               {activePicker === 'startVerse' && (
-                <NumberPicker 
+                <NumberPicker
                   title="Versículo Inicial"
                   value={selectedStartVerse}
                   onChange={setSelectedStartVerse}
@@ -940,16 +1004,16 @@ export default function App() {
                   onClose={() => setActivePicker(null)}
                 />
               )}
-              <span className="text-slate-400">-</span>
+              <span className="text-slate-400 text-xs">-</span>
               <button
                 ref={endVerseBtnRef}
                 onClick={() => setActivePicker('endVerse')}
-                className="w-12 h-8 px-2 border border-slate-200 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-700 font-medium flex items-center justify-center transition-colors"
+                className="w-11 h-8 px-2 border border-slate-200 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-700 font-mono text-xs font-semibold tabular-nums flex items-center justify-center transition-colors"
               >
                 {selectedEndVerse || '-'}
               </button>
               {activePicker === 'endVerse' && (
-                <NumberPicker 
+                <NumberPicker
                   title="Versículo Final"
                   value={selectedEndVerse}
                   onChange={setSelectedEndVerse}
@@ -960,15 +1024,39 @@ export default function App() {
                 />
               )}
             </div>
+
+            <div className="hidden xl:block w-px h-5 bg-slate-200 mx-0.5" />
+
+            {/* Quick Reference Jump */}
+            <form onSubmit={handleQuickRefSubmit} className="relative flex items-center">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
+              <input
+                type="text"
+                value={quickRef}
+                onChange={(e) => setQuickRef(e.target.value)}
+                placeholder="Ir para: Rm 8:1-4"
+                aria-label="Atalho de referência bíblica"
+                className="pl-8 pr-2.5 h-8 w-40 sm:w-44 text-xs border border-slate-200 rounded-lg bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40 text-slate-700 placeholder:text-slate-400 transition-colors"
+              />
+            </form>
           </div>
-          
-          <div className="flex gap-2 w-full sm:w-auto shrink-0 flex-wrap items-center">
+
+          <div className="flex gap-2 shrink-0 flex-wrap items-center">
             <button
               onClick={handleAnalyze}
               disabled={isAnalyzing || !selectedChapter}
-              className="bg-indigo-600 text-white px-5 py-1.5 text-sm rounded-lg font-medium hover:bg-indigo-700 disabled:bg-indigo-400 disabled:cursor-not-allowed transition-colors shadow-sm flex-1 sm:flex-none flex items-center justify-center whitespace-nowrap"
+              className="bg-indigo-600 text-white px-4 py-1.5 text-xs sm:text-sm rounded-lg font-medium hover:bg-indigo-700 disabled:bg-indigo-400 disabled:cursor-not-allowed transition-colors shadow-xs flex items-center justify-center whitespace-nowrap shrink-0"
             >
               {isAnalyzing ? 'Carregando...' : 'Carregar e Analisar'}
+            </button>
+            <button
+              onClick={() => setIsCustomTextOpen(true)}
+              disabled={isAnalyzing}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm rounded-lg font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0"
+              title="Colar qualquer tradução bíblica ou texto livre para analisar"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5 text-indigo-600" />
+              <span>Texto Livre</span>
             </button>
             {(propositions.length > 0 || text.trim().length > 0 || aiAnalysisText || isAnalyzingFull) && (
               <button
@@ -981,23 +1069,28 @@ export default function App() {
                     return next;
                   });
                 }}
-                className={`flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg font-medium transition-colors shadow-sm flex-1 sm:flex-none justify-center whitespace-nowrap border ${
-                  showAiPanel 
-                    ? 'bg-indigo-100 text-indigo-800 hover:bg-indigo-200 border-indigo-200' 
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs sm:text-sm rounded-lg font-medium transition-colors whitespace-nowrap shrink-0 border ${
+                  showAiPanel
+                    ? 'bg-indigo-100 text-indigo-800 hover:bg-indigo-200 border-indigo-200'
                     : 'bg-emerald-600 text-white hover:bg-emerald-700 border-emerald-600'
                 }`}
                 title={showAiPanel ? "Ocultar painel de Análise Exegética IA" : "Exibir painel de Análise Exegética IA"}
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                <span>{showAiPanel ? 'Ocultar Análise IA' : 'Ver Análise IA'}</span>
+                <span>{showAiPanel ? 'Ocultar IA' : 'Análise IA'}</span>
               </button>
             )}
             {propositions.length > 0 && (
               <button
                 onClick={() => {
+                  if (activeAbortControllerRef.current) {
+                    activeAbortControllerRef.current.abort();
+                  }
+                  setCurrentId(null);
+                  setTitle('Análise sem título');
                   setPropositions([]);
                   setArcNodes([]);
-                  handleSetText('');
+                  setText('');
                   setSelectedBook('Gênesis');
                   setSelectedChapter('1');
                   setSelectedStartVerse('');
@@ -1006,7 +1099,7 @@ export default function App() {
                   setIsAiPanelMaximized(false);
                   setAiAnalysisText(null);
                 }}
-                className="bg-white border border-slate-200 text-slate-600 px-4 py-1.5 text-sm rounded-lg font-medium hover:bg-slate-50 hover:text-slate-900 transition-colors shadow-sm flex-1 sm:flex-none flex items-center justify-center whitespace-nowrap"
+                className="bg-white border border-slate-200 text-slate-600 px-3 py-1.5 text-xs sm:text-sm rounded-lg font-medium hover:bg-slate-50 hover:text-slate-900 transition-colors flex items-center justify-center whitespace-nowrap shrink-0"
               >
                 Limpar
               </button>
@@ -1018,7 +1111,18 @@ export default function App() {
         <div id="board-section" className="flex-1 flex flex-col lg:flex-row min-h-0 bg-slate-50 relative overflow-hidden">
           <div className={`flex-1 flex flex-col min-h-0 relative ${isAiPanelMaximized && showAiPanel ? 'hidden' : 'flex'}`}>
             <ErrorBoundary>
-              <ArcingBoard propositions={propositions} setPropositions={handleSetPropositions} nodes={arcNodes} setNodes={handleSetArcNodes} />
+              <ArcingBoard
+                propositions={propositions}
+                setPropositions={handleSetPropositions}
+                nodes={arcNodes}
+                setNodes={handleSetArcNodes}
+                title={title}
+                aiAnalysisText={aiAnalysisText}
+                onSelectPresetPassage={(preset) =>
+                  analyzeReference(preset.book, preset.chapter, preset.startVerse, preset.endVerse)
+                }
+                onOpenCustomText={() => setIsCustomTextOpen(true)}
+              />
             </ErrorBoundary>
           </div>
           {showAiPanel && (propositions.length > 0 || isAnalyzingFull || aiAnalysisText) && (
@@ -1103,15 +1207,24 @@ export default function App() {
         </div>
       </main>
 
-      <footer className="h-8 bg-slate-900 flex items-center justify-between px-6 text-[10px] text-slate-400 shrink-0 hidden sm:flex z-50">
-        <div className="flex gap-4">
-          <span className="flex items-center gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-green-500"></span> Nuvem Sincronizada Automática
+      <footer className="h-8 bg-slate-900 border-t border-slate-800 items-center justify-between px-5 text-[11px] text-slate-400 shrink-0 hidden sm:flex z-50">
+        <div className="flex items-center gap-3 truncate">
+          <span className="text-slate-300 font-medium">
+            {user
+              ? currentId
+                ? 'Sincronizado na nuvem'
+                : 'Rascunho não salvo'
+              : 'Modo local (entre para salvar na nuvem)'}
           </span>
-          <span>{currentId ? 'Editando análise salva' : 'Rascunho local'}</span>
         </div>
-        <div className="flex gap-4">
-          <span className="font-mono">UTC-3 | PROD_v1.0.6</span>
+        <div className="flex items-center gap-3 font-mono text-[10px] text-slate-400 whitespace-nowrap">
+          <span>Ctrl+S Salvar</span>
+          <span className="opacity-40">·</span>
+          <span>Ctrl+Z Desfazer</span>
+          <span className="opacity-40">·</span>
+          <span>Ctrl+Clique Dividir</span>
+          <span className="opacity-40">·</span>
+          <span>Shift+Clique Unir</span>
         </div>
       </footer>
       
@@ -1142,6 +1255,11 @@ export default function App() {
         isOpen={isSessionTransferOpen}
         onClose={() => setIsSessionTransferOpen(false)}
         user={user}
+      />
+      <CustomTextModal
+        isOpen={isCustomTextOpen}
+        onClose={() => setIsCustomTextOpen(false)}
+        onSubmit={handleCustomTextSubmit}
       />
 
       {/* Cloud Notification Toast */}
